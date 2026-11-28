@@ -115,7 +115,9 @@ namespace acgdl {
         m_stats->setOpacity(170);
         m_mainLayer->addChildAtPosition(m_stats, Anchor::Center, {0.f, -136.f});
 
+#if defined(GEODE_IS_WINDOWS) || defined(GEODE_IS_MACOS)
         PlatformToolbox::showCursor(); // abierto en pleno nivel, el raton esta oculto
+#endif
         this->schedule(schedule_selector(Panel::tick), 0.2f);
         this->tick(0.f);
         return true;

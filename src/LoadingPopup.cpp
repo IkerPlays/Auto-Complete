@@ -7,6 +7,13 @@ using namespace geode::prelude;
 
 namespace acgdl {
 
+    // El juego oculta el raton al jugar. Solo en escritorio (en movil no existe y llamarlo rompe).
+    static void showMouse() {
+#if defined(GEODE_IS_WINDOWS) || defined(GEODE_IS_MACOS)
+        PlatformToolbox::showCursor();
+#endif
+    }
+
     static constexpr float BAR_W = 300.f;
     static constexpr float BAR_H = 18.f;
 
@@ -74,7 +81,7 @@ namespace acgdl {
         });
         m_mainLayer->addChildAtPosition(cancel, Anchor::Center, {70.f, -86.f});
 
-        PlatformToolbox::showCursor(); // el juego oculta el raton al jugar: aqui hace falta para pulsar los botones
+        showMouse();
         this->schedule(schedule_selector(LoadingPopup::tick), 0.05f);
         return true;
     }
@@ -86,7 +93,7 @@ namespace acgdl {
             return;
         }
 
-        PlatformToolbox::showCursor(); // el juego lo vuelve a ocultar al reiniciar el nivel
+        showMouse(); // el juego lo vuelve a ocultar al reiniciar el nivel
         float pct = std::clamp(st.percent, 0.f, 100.f);
         m_fillNode->setContentSize({std::max(12.f, BAR_W * pct / 100.f), BAR_H});
         m_percent->setString(fmt::format("{}%", static_cast<int>(pct)).c_str());
@@ -108,7 +115,6 @@ namespace acgdl {
 
     void LoadingPopup::finish() {
         this->unschedule(schedule_selector(LoadingPopup::tick));
-        PlatformToolbox::hideCursor(); // de vuelta al juego
         this->onClose(nullptr);
     }
 
