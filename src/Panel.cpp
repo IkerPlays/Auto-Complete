@@ -115,6 +115,7 @@ namespace acgdl {
         m_stats->setOpacity(170);
         m_mainLayer->addChildAtPosition(m_stats, Anchor::Center, {0.f, -136.f});
 
+        PlatformToolbox::showCursor(); // abierto en pleno nivel, el raton esta oculto
         this->schedule(schedule_selector(Panel::tick), 0.2f);
         this->tick(0.f);
         return true;
