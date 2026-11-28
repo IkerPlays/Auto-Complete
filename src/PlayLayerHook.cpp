@@ -104,6 +104,9 @@ namespace {
         bool lastPathOk = false;
         float bestPercent = 0.f;
         bool trajChecked = false;
+        int G = 3;                              // pasos por grupo: resolver, verificar y ejecutar usan lo mismo
+        size_t planStart = 0;                   // paso en que empezo el plan del simulador que se sigue
+        std::vector<cocos2d::CCPoint> planPath; // trayectoria prevista de ese plan
         float cpSpacing = 45.f;
         acgdl::Humanizer hum;
         int liveDeaths = 0;
@@ -212,17 +215,11 @@ namespace {
 
     void startReplay(PlayLayer* pl, int until, bool full);
 
-    // Pasos consecutivos con la misma pulsacion (hasta maxK). La verificacion y la ejecucion
-    // agrupan EXACTAMENTE igual: una sola actualizacion del juego por grupo en vez de una por paso.
-    int batchLen(int step, int maxK) {
-        if (maxK <= 1) return 1;
-        auto at = [&](int i) -> uint8_t {
-            return static_cast<size_t>(i) < g.inputs.size() ? g.inputs[static_cast<size_t>(i)] : 0;
-        };
-        uint8_t v = at(step);
-        int k = 1;
-        while (k < maxK && at(step + k) == v) k++;
-        return k;
+    // Tamano del grupo: las pulsaciones solo cambian cada G pasos y cada grupo es UNA actualizacion
+    // del juego. Resolver, verificar y ejecutar usan exactamente lo mismo, asi coinciden.
+    int groupSetting() {
+        int64_t v = Mod::get()->getSettingValue<int64_t>("group-steps");
+        return static_cast<int>(std::clamp<int64_t>(v, 1, 6));
     }
 
     // Cada modo tiene su ritmo natural, medido en macros reales de extreme demons
@@ -502,6 +499,7 @@ namespace {
         }
         int back = 360 + 120 * std::min(g.verifyFails, 12);
         int keep = std::clamp(k - back, 0, static_cast<int>(g.inputs.size()));
+        keep = keep / g.G * g.G; // alineado a grupos
         g.inputs.resize(static_cast<size_t>(keep));
         startReplay(pl, keep, false);
     }
@@ -556,6 +554,7 @@ class $modify(ACPlayLayer, PlayLayer) {
         g.data = acgdl::scanLevel(this);
         // niveles enormes: checkpoints mas espaciados (cada uno es caro). Igual en resolver, repetir y ejecutar.
         g.cpSpacing = g.data.totalObjects > 100000 ? 120.f : g.data.totalObjects > 40000 ? 75.f : 45.f;
+        g.G = groupSetting();
         st.info = g.data.summary();
         log::info("[AutoComplete] objetos: {}", g.data.typeReport);
 
@@ -690,11 +689,18 @@ class $modify(ACBase, GJBaseGameLayer) {
         g.fails++;
         g.totalFails++;
 
-        // si sigue fallando en el mismo punto, se descartan checkpoints para ir mas atras
-        if (g.fails % 6 == 0 && !g.cpStep.empty() && pl->m_checkpointArray &&
-            pl->m_checkpointArray->count() > 0) {
-            pl->removeCheckpoint(false); // el juego tambien limpia el objeto fisico del checkpoint
-            g.cpStep.pop_back();
+        // si sigue fallando en el mismo punto, se descartan checkpoints para ir mas atras, y cada vez
+        // MAS: 1, 2, 3... y, si llega a ser mucho, la mitad o todos (empezar de cero)
+        if (g.fails % 3 == 0 && !g.cpStep.empty()) {
+            int total = static_cast<int>(g.cpStep.size());
+            int toRemove = 1 + g.fails / 4;
+            if (g.fails >= 90) toRemove = total;
+            else if (g.fails >= 45) toRemove = std::max(toRemove, total / 2);
+            toRemove = std::min(toRemove, total);
+            for (int i = 0; i < toRemove && pl->m_checkpointArray && pl->m_checkpointArray->count() > 0; i++) {
+                pl->removeCheckpoint(false); // el juego tambien limpia el objeto fisico del checkpoint
+                g.cpStep.pop_back();
+            }
         }
 
         int target = g.cpStep.empty() ? 0 : g.cpStep.back();
@@ -776,7 +782,33 @@ class $modify(ACBase, GJBaseGameLayer) {
         constexpr int HORIZON = 84;
         constexpr int COMMIT = 6;
 
-        if (g.mpcIdx < g.mpcPlan.size()) return g.mpcPlan[g.mpcIdx++] != 0;
+        // Siguiendo un plan: el jugador va por la trayectoria prevista. Si se desvia, se replanifica.
+        if (g.mpcIdx < g.mpcPlan.size()) {
+            size_t rel = static_cast<size_t>(g.step) - g.planStart; // pasos ya ejecutados del plan
+            bool onTrack = true;
+            if (rel > 0 && rel - 1 < g.planPath.size()) {
+                auto pos = p->getPosition();
+                auto pr = g.planPath[rel - 1];
+                g.checks++;
+                if (std::fabs(pos.x - pr.x) > 5.f || std::fabs(pos.y - pr.y) > 5.f) {
+                    g.mismatch++;
+                    onTrack = false;
+                }
+                if (g.checks >= 60 && g.mismatch * 100 > g.checks * 45) {
+                    g.mpcDisabled = true;
+                    acgdl::stats().diag = "Simulador de trayectoria desactivado: no coincide con el juego";
+                    log::warn("[AutoComplete] simulador desactivado ({} de {} comprobaciones fallaron)", g.mismatch, g.checks);
+                }
+            }
+            if (onTrack) {
+                bool w = g.mpcPlan[g.mpcIdx] != 0;
+                g.mpcIdx += static_cast<size_t>(g.G);
+                return w;
+            }
+            g.mpcPlan.clear();
+            g.mpcIdx = 0;
+            g.predValid = false;
+        }
 
         // comprobar la prediccion anterior contra la realidad
         if (g.predValid && g.predStep == g.step) {
@@ -814,7 +846,8 @@ class $modify(ACBase, GJBaseGameLayer) {
             }
         }
         int n = std::min(HORIZON, static_cast<int>((stopX - px) / perStep));
-        if (n < 18) return base; // demasiado cerca de algo que el simulador no modela
+        n = n / g.G * g.G; // multiplo del grupo
+        if (n < std::max(18, g.G * 3)) return base; // demasiado cerca de algo que el simulador no modela
 
         // objetos cuyo estado se restaura tras simular
         std::vector<GameObject*> touch;
@@ -879,11 +912,17 @@ class $modify(ACBase, GJBaseGameLayer) {
             acgdl::Humanizer hm = g.hum;
             acgdl::BotMemory mem = g.mem;
             acgdl::DecideOpts oo = o;
-            oo.steps = 1; // dentro del simulador cada decision es de un paso
+            oo.steps = g.G; // dentro del simulador tambien se decide por grupos
             bool last = h0;
             acts.assign(static_cast<size_t>(n), 0);
             return acgdl::traj::simulate(pl, p, n, stopX, [&](int i, PlayerObject* f) {
                 bool w;
+                if (i % g.G != 0) {
+                    // dentro de un grupo la pulsacion no cambia
+                    w = last;
+                    if (i < n) acts[static_cast<size_t>(i)] = w ? 1 : 0;
+                    return w;
+                }
                 if (c.kind == 1) {
                     w = true;
                 } else if (c.kind == 2) {
@@ -899,6 +938,7 @@ class $modify(ACBase, GJBaseGameLayer) {
                     int mh = minHold, mr = minRel;
                     humanForPlayer(f, mh, mr);
                     w = acgdl::humanize(hm, w, mh, mr, f->m_isDashing);
+                    hm.since += g.G - 1;
                 }
                 last = w;
                 if (i < n) acts[static_cast<size_t>(i)] = w ? 1 : 0;
@@ -953,14 +993,16 @@ class $modify(ACBase, GJBaseGameLayer) {
         g.recentPlans.push_back(bestKey);
         if (g.recentPlans.size() > 6) g.recentPlans.erase(g.recentPlans.begin());
 
-        size_t commit = std::min(static_cast<size_t>(COMMIT), bestActs.size());
+        // Un plan que sobrevive todo el horizonte se SIGUE entero (hasta ~0.2 s) en vez de replanificar
+        // cada pocos pasos: asi el jugador recorre exactamente la trayectoria calculada.
+        size_t want = survivor ? 48u : static_cast<size_t>(COMMIT);
+        want = std::max<size_t>(want / static_cast<size_t>(g.G) * static_cast<size_t>(g.G), static_cast<size_t>(g.G));
+        size_t commit = std::min(want, bestActs.size());
         g.mpcPlan.assign(bestActs.begin(), bestActs.begin() + static_cast<long>(commit));
-        g.mpcIdx = 1;
-        if (bestPath.size() >= commit) {
-            g.pred = bestPath[commit - 1];
-            g.predStep = g.step + static_cast<int>(commit);
-            g.predValid = true;
-        }
+        g.mpcIdx = static_cast<size_t>(g.G);
+        g.planStart = static_cast<size_t>(g.step);
+        g.planPath = bestPath;
+        g.predValid = false;
         return g.mpcPlan[0] != 0;
     }
 
@@ -1001,6 +1043,7 @@ class $modify(ACBase, GJBaseGameLayer) {
         }
         o.dual = pl->m_gameState.m_isDualMode;
         o.p2 = pl->m_player2;
+        o.steps = g.G;
         bool want = acgdl::decideHold(p, g.data, g.mem, g.step, o);
         if (g.trajOn && g.mutLeft == 0 && !p->m_isDead) want = this->mpcStep(pl, p, want, o);
 
@@ -1008,7 +1051,7 @@ class $modify(ACBase, GJBaseGameLayer) {
         if (g.hist.size() > 64) g.hist.pop_front();
 
         if (g.mutLeft > 0) {
-            g.mutLeft--;
+            g.mutLeft = std::max(0, g.mutLeft - g.G);
             switch (g.mutType) {
                 case 0:
                     if (rand01() < 0.012f) g.mutFlip = !g.mutFlip;
@@ -1059,12 +1102,17 @@ class $modify(ACBase, GJBaseGameLayer) {
             humanForPlayer(p, minHold, minRel);
             if (humanOn()) want = acgdl::humanize(g.hum, want, minHold, minRel, p->m_isDashing);
             else g.hum.cur = want;
+            g.hum.since += g.G - 1; // el grupo ocupa G pasos de tiempo
         }
         setHold(pl, want);
-        g.inputs.push_back(want ? 1 : 0);
+        for (int i = 0; i < g.G; i++) g.inputs.push_back(want ? 1 : 0);
 
-        GJBaseGameLayer::update(STEP);
-        g.step++;
+        auto before = pl->m_gameState.m_currentProgress;
+        GJBaseGameLayer::update(STEP * static_cast<float>(g.G));
+        int done = static_cast<int>(pl->m_gameState.m_currentProgress - before);
+        if (done < 1 || done > g.G) done = g.G;
+        g.step += done;
+        g.inputs.resize(static_cast<size_t>(g.step)); // siempre una entrada por paso
 
         // progreso guardado cada ~10 s de nivel (permite continuar niveles muy largos)
         if (std::abs(g.step - g.lastSaveStep) >= 2400) {
@@ -1080,7 +1128,7 @@ class $modify(ACBase, GJBaseGameLayer) {
         }
     }
 
-    // ---- un paso de repeticion desde cero ----
+    // ---- un grupo de repeticion desde cero ----
     void replayStep(PlayLayer* pl) {
         auto p = pl->m_player1;
         if (!p) {
@@ -1118,7 +1166,7 @@ class $modify(ACBase, GJBaseGameLayer) {
             g.lastCpX = px;
         }
 
-        int k = batchLen(g.step, std::min(4, g.replayUntil - g.step));
+        int k = std::min(g.G, g.replayUntil - g.step);
         setHold(pl, g.inputs[static_cast<size_t>(g.step)] != 0);
         auto before = pl->m_gameState.m_currentProgress;
         GJBaseGameLayer::update(STEP * static_cast<float>(k));
@@ -1134,8 +1182,7 @@ class $modify(ACBase, GJBaseGameLayer) {
     int playBatch(PlayLayer* pl, int avail) {
         auto p = pl->m_player1;
         int k = 1;
-        if (g.phase == PH_PLAY) k = batchLen(g.step, 4);
-        else k = 2;
+        k = g.G; // PLAY y LIVE: grupos fijos de G pasos, igual que al resolver y verificar
         if (avail < k) return 0;
 
         if (p && g.phase == PH_PLAY && !p->m_isDead) {

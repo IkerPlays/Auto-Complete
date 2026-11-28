@@ -8,7 +8,7 @@
 	},
 	"id": "ikerplays.autocomplete",
 	"name": "Auto Complete",
-	"version": "v1.16.0",
+	"version": "v1.17.0",
 	"developer": "IkerPlays",
 	"description": "Lee el nivel al entrar y se lo pasa solo: salta pinchos, pulsa orbes y controla nave, ufo y wave. Funciona en PC y móvil.",
 	"tags": [
@@ -97,6 +97,14 @@
 			"max": 60,
 			"name": "Velocidad de resolucion (ms por frame)",
 			"description": "Cuanto tiempo de cada frame se dedica a resolver durante la pantalla de carga. Mas alto = resuelve mas rapido pero la pantalla va menos fluida."
+		},
+		"group-steps": {
+			"type": "int",
+			"default": 3,
+			"min": 1,
+			"max": 6,
+			"name": "Pasos por grupo",
+			"description": "Las pulsaciones cambian como maximo cada N pasos de fisica (1 paso = 1/240 s) y cada grupo es una sola actualizacion del juego. Mas alto = va mas fluido pero menos preciso; 1 = maxima precision (y mas lento)."
 		}
 	}
 }
