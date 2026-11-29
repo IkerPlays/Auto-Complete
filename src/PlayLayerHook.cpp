@@ -190,7 +190,8 @@ namespace {
 
     std::string solKey(PlayLayer* pl) {
         std::string name = pl->m_level ? std::string(pl->m_level->m_levelName) : std::string("?");
-        return fmt::format("sol-{}-{}-{}", name, g.data.totalObjects, static_cast<int>(g.data.endX));
+        // el tamano de grupo forma parte de la clave: una solucion hecha con otro tamano no encaja
+        return fmt::format("sol2-g{}-{}-{}-{}", g.G, name, g.data.totalObjects, static_cast<int>(g.data.endX));
     }
 
     // Guarda la solucion como longitudes de tramos (pulsado / soltado): ocupa muy poco.
@@ -247,6 +248,16 @@ namespace {
     }
 
     void startReplay(PlayLayer* pl, int until, bool full);
+
+    // Alinea las pulsaciones a grupos de G pasos (el valor del primer paso de cada grupo), que es
+    // exactamente lo que hacen la verificacion y la ejecucion.
+    void quantizeGroups(std::vector<uint8_t>& v, int G) {
+        if (G <= 1) return;
+        for (size_t i = 0; i < v.size(); i += static_cast<size_t>(G)) {
+            uint8_t val = v[i];
+            for (size_t k = 1; k < static_cast<size_t>(G) && i + k < v.size(); k++) v[i + k] = val;
+        }
+    }
 
     // Tamano del grupo: las pulsaciones solo cambian cada G pasos y cada grupo es UNA actualizacion
     // del juego. Resolver, verificar y ejecutar usan exactamente lo mismo, asi coinciden.
@@ -437,6 +448,7 @@ namespace {
                 g.macroTrial = 0;
                 g.macroDeath.clear();
                 g.inputs = acgdl::macro::toInputs(g.macro, MACRO_OFFS[0]);
+                quantizeGroups(g.inputs, g.G);
                 st.diag = fmt::format("Macro encontrado: {} ({} pulsaciones). Verificando...",
                     g.macro.file, g.macro.events.size());
                 log::info("[AutoComplete] macro '{}' ({} eventos, {} pasos)", g.macro.file, g.macro.events.size(), g.inputs.size());
@@ -504,6 +516,7 @@ namespace {
             int n = static_cast<int>(sizeof(MACRO_OFFS) / sizeof(MACRO_OFFS[0]));
             if (g.macroTrial < n) {
                 g.inputs = acgdl::macro::toInputs(g.macro, MACRO_OFFS[g.macroTrial]);
+                quantizeGroups(g.inputs, g.G);
                 acgdl::stats().diag = fmt::format("Macro {}: probando desfase {} ({} de {})...",
                     g.macro.file, MACRO_OFFS[g.macroTrial], g.macroTrial + 1, n);
                 startReplay(pl, static_cast<int>(g.inputs.size()), true);
@@ -514,6 +527,7 @@ namespace {
                 if (g.macroDeath[static_cast<size_t>(i)] > g.macroDeath[static_cast<size_t>(best)]) best = i;
             }
             g.inputs = acgdl::macro::toInputs(g.macro, MACRO_OFFS[best]);
+            quantizeGroups(g.inputs, g.G);
             k = g.macroDeath[static_cast<size_t>(best)];
             g.macroMode = false;
             log::info("[AutoComplete] macro: mejor desfase {} (llega al paso {})", MACRO_OFFS[best], k);
