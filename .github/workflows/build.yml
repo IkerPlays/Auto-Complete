@@ -41,7 +41,7 @@ jobs:
           bindings: geode-sdk/bindings
           bindings-ref: main
           combine: true
-          sdk: nightly
+          sdk: v6.0.0
           target: ${{ matrix.config.target }}
 
   package:
