@@ -111,10 +111,14 @@ namespace acgdl {
 
         // Planificador de vuelo (nave, wave, ufo, swing): busca un camino libre entre
         // pinchos y bloques en una rejilla por delante y devuelve la altura objetivo.
-        bool planPath(LevelData const& d, float px, float py, float ups, float& outY) {
+        // Los pinchos matan con el nucleo pequeno del jugador (~9x9) y los bloques con el grande (30x30);
+        // la wave usa el pequeno para todo. Por eso cada obstaculo tiene su propio margen.
+        bool planPath(LevelData const& d, float px, float py, float ups, bool wave, float& outY) {
             constexpr float DX = 15.f;
             constexpr float DY = 15.f;
-            constexpr float BOX = 13.f;
+            constexpr float BOX = 14.f;                  // radio de busqueda (el mayor)
+            float hazBox = 6.f;
+            float solBox = wave ? 7.f : 14.f;
             constexpr int R = 41;
             constexpr int MID = 20;
             constexpr int MAXC = 28;
@@ -125,19 +129,20 @@ namespace acgdl {
             float ymin = py - MID * DY - BOX;
             float ymax = py + MID * DY + BOX;
 
-            static std::vector<Box> nearBoxes;
+            struct Near { Box b; bool hazard; };
+            static std::vector<Near> nearBoxes;
             nearBoxes.clear();
-            auto gather = [&](std::vector<Box> const& v, float maxW) {
+            auto gather = [&](std::vector<Box> const& v, float maxW, bool hazard) {
                 for (size_t i = firstFrom(v, xmin - maxW); i < v.size(); i++) {
                     Box const& b = v[i];
                     if (b.minX > xmax) break;
                     if (b.maxX < xmin) continue;
                     if (b.maxY < ymin || b.minY > ymax) continue;
-                    nearBoxes.push_back(b);
+                    nearBoxes.push_back({b, hazard});
                 }
             };
-            gather(d.hazards, d.maxHazardW);
-            gather(d.solids, d.maxSolidW);
+            gather(d.hazards, d.maxHazardW, true);
+            gather(d.solids, d.maxSolidW, false);
 
             static bool blocked[MAXC + 1][R];
             static bool reach[MAXC + 1][R];
@@ -147,11 +152,13 @@ namespace acgdl {
                 float cx = px + c * DX;
                 for (int r = 0; r < R; r++) {
                     float cy = py + (r - MID) * DY;
-                    bool bl = (cy - BOX < 0.f); // suelo
+                    bool bl = (cy - (wave ? solBox : 14.f) < 0.f); // suelo
                     if (!bl) {
-                        for (auto const& b : nearBoxes) {
-                            if (b.maxX > cx - BOX && b.minX < cx + BOX &&
-                                b.maxY > cy - BOX && b.minY < cy + BOX) {
+                        for (auto const& nb : nearBoxes) {
+                            float r = nb.hazard ? hazBox : solBox;
+                            Box const& b = nb.b;
+                            if (b.maxX > cx - r && b.minX < cx + r &&
+                                b.maxY > cy - r && b.minY < cy + r) {
                                 bl = true;
                                 break;
                             }
@@ -213,9 +220,9 @@ namespace acgdl {
             return true;
         }
 
-        float flyTarget(LevelData const& d, float px, float py, float ups) {
+        float flyTarget(LevelData const& d, float px, float py, float ups, bool wave) {
             float target;
-            if (planPath(d, px, py, ups, target)) return target;
+            if (planPath(d, px, py, ups, wave, target)) return target;
             bool bounded;
             return corridorTarget(d, px, py, ups * 0.4f, bounded);
         }
@@ -340,7 +347,7 @@ namespace acgdl {
 
         // ---- Wave: mantener la altura del pasillo ----
         if (p->m_isDart) {
-            float target = flyTarget(d, px, py, ups);
+            float target = flyTarget(d, px, py, ups, true);
             // histeresis: no cambia de direccion por diferencias minimas (evita el temblor)
             bool prevUp = flipped ? !opts.wasHolding : opts.wasHolding;
             bool wantUp = prevUp ? (py < target + 3.f) : (py < target - 3.f);
@@ -349,7 +356,7 @@ namespace acgdl {
 
         // ---- Nave: control con prediccion de velocidad ----
         if (p->m_isShip) {
-            float target = flyTarget(d, px, py, ups);
+            float target = flyTarget(d, px, py, ups, false);
             float pred = py + vy * 30.f;
             bool prevUp = flipped ? !opts.wasHolding : opts.wasHolding;
             bool wantUp = prevUp ? (pred < target + 4.f) : (pred < target - 4.f);
@@ -358,7 +365,7 @@ namespace acgdl {
 
         // ---- UFO: toques repetidos (30 por segundo) ----
         if (p->m_isBird) {
-            float target = flyTarget(d, px, py, ups);
+            float target = flyTarget(d, px, py, ups, false);
             float pred = py + vy * 30.f;
             bool need = flipped ? (pred > target + 8.f) : (pred < target - 8.f);
             return need && (step % 16 < 6);
@@ -366,7 +373,7 @@ namespace acgdl {
 
         // ---- Swing: cambia de direccion al acercarse a los limites ----
         if (p->m_isSwing) {
-            float target = flyTarget(d, px, py, ups);
+            float target = flyTarget(d, px, py, ups, false);
             bool goingUp = vy > 0.f;
             float pred = py + vy * 30.f;
             bool needFlip = goingUp ? pred > target + 30.f : pred < target - 30.f;
