@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <unordered_set>
 #include <vector>
 
@@ -126,6 +128,37 @@ namespace {
     };
 
     Run g;
+
+    // Informe de estado: se reescribe mientras juega. Si el juego se cierra de golpe, queda
+    // la ultima fase, paso y posicion conocidos (sirve para saber donde fallo).
+    void writeReport(PlayLayer* pl, char const* where, bool force = false) {
+        static auto last = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+        auto now = std::chrono::steady_clock::now();
+        if (!force && std::chrono::duration<double>(now - last).count() < 0.5) return;
+        last = now;
+
+        std::error_code ec;
+        auto path = std::filesystem::path(acgdl::macro::folder()).parent_path() / "report.txt";
+        std::ofstream f(path, std::ios::trunc);
+        if (!f) return;
+        auto p = pl ? pl->m_player1 : nullptr;
+        char const* phase = g.phase == PH_SOLVE ? "resolviendo" : g.phase == PH_REPLAY ? "repitiendo/verificando"
+            : g.phase == PH_PLAY ? "ejecutando solucion" : g.phase == PH_LIVE ? "directo"
+            : g.phase == PH_WAIT ? "esperando" : "apagado";
+        f << "Auto Complete " << Mod::get()->getVersion().toVString() << "\n"
+          << "evento: " << where << "\n"
+          << "nivel: " << (pl && pl->m_level ? std::string(pl->m_level->m_levelName) : std::string("?")) << "\n"
+          << "fase: " << phase << "\n"
+          << "paso: " << g.step << " / pasos de la solucion: " << g.inputs.size() << "\n"
+          << "x: " << (p ? p->getPositionX() : 0.f) << "  y: " << (p ? p->getPositionY() : 0.f)
+          << "  porcentaje: " << (pl ? pl->getCurrentPercent() : 0.f) << "\n"
+          << "practica: " << (pl && pl->m_isPracticeMode) << "  modo prueba: " << (pl && pl->m_isTestMode)
+          << "  verificando en normal: " << g.verifyNormal << "  normal ok: " << g.normalOk << "\n"
+          << "grupo: " << g.G << "  simulador: " << g.trajOn << " (desactivado: " << g.mpcDisabled << ")\n"
+          << "fallos: " << g.fails << " (total " << g.totalFails << ")  reparaciones: " << g.verifyFails << "\n"
+          << "checkpoints: " << g.cpStep.size() << "\n"
+          << "ultimo aviso: " << acgdl::stats().diag << "\n";
+    }
 
     bool botOn() { return Mod::get()->getSettingValue<bool>("auto-play"); }
     bool searchOn() { return Mod::get()->getSettingValue<bool>("rewind"); }
@@ -319,6 +352,7 @@ namespace {
         g.readyWait = 0.f;
         g.settle = 4;
         log::info("[AutoComplete] modo directo");
+        writeReport(pl, "pasa a modo directo", true);
     }
 
     void leaveBot(PlayLayer* pl) {
@@ -384,6 +418,7 @@ namespace {
         st.diag = fmt::format("Longitud del nivel (juego): {}  |  objetos hasta x={}",
             static_cast<int>(pl->m_levelLength), static_cast<int>(g.data.endX));
         log::info("[AutoComplete] solver iniciado ({})", st.diag);
+        writeReport(pl, "inicio de la resolucion", true);
         if (auto popup = acgdl::LoadingPopup::create()) {
             popup->show();
         }
@@ -451,6 +486,7 @@ namespace {
         g.readyWait = 0.f;
         g.settle = 3;
         log::info("[AutoComplete] repeticion desde cero: {} pasos (completa: {})", until, full);
+        writeReport(pl, full ? "verificacion completa" : "reparacion (repeticion parcial)", true);
         st.diag = full ? fmt::format("Verificando la solucion desde cero ({} pasos)...", until)
                        : fmt::format("Reparando: repitiendo {} pasos ya verificados...", until);
 
@@ -531,6 +567,8 @@ namespace {
         g.readyWait = 0.f;
         g.settle = 4;
         log::info("[AutoComplete] solucion verificada: {} pasos, {} reintentos", g.inputs.size(), g.totalFails);
+        Mod::get()->setSavedValue<bool>("running", true); // se limpia al salir del nivel; si queda activo, el juego se cerro a mitad
+        writeReport(pl, "solucion verificada, empieza la ejecucion", true);
 
         Notification::create(
             fmt::format("Solucion lista ({} pasos). Ejecutando en modo {}...", g.inputs.size(), pl->m_isPracticeMode ? "practica" : "normal"),
@@ -544,6 +582,14 @@ class $modify(ACPlayLayer, PlayLayer) {
     void setupHasCompleted() {
         PlayLayer::setupHasCompleted();
 
+        // si la sesion anterior se cerro mientras ejecutaba (crash), se avisa y se indica donde mirar
+        if (Mod::get()->getSavedValue<bool>("running", false)) {
+            Mod::get()->setSavedValue<bool>("running", false);
+            log::warn("[AutoComplete] la sesion anterior se cerro mientras ejecutaba una solucion (informe: {}/report.txt)",
+                std::filesystem::path(acgdl::macro::folder()).parent_path().string());
+            Notification::create("Auto Complete: la sesion anterior se cerro mientras ejecutaba. Mira report.txt en la carpeta del mod.",
+                NotificationIcon::Warning, 6.f)->show();
+        }
         acgdl::traj::reset();
         acgdl::dbg::reset();
         g = Run();
@@ -653,6 +699,7 @@ class $modify(ACPlayLayer, PlayLayer) {
             return;
         }
         if (g.phase != PH_OFF) {
+            Mod::get()->setSavedValue<bool>("running", false);
             this->handleButton(false, 1, true);
             g.holding = false;
             g.finished = true;
@@ -662,6 +709,7 @@ class $modify(ACPlayLayer, PlayLayer) {
     }
 
     void onQuit() {
+        Mod::get()->setSavedValue<bool>("running", false);
         acgdl::traj::reset();
         acgdl::dbg::reset();
         g.trajOn = false;
@@ -1316,6 +1364,7 @@ class $modify(ACBase, GJBaseGameLayer) {
                 st.checkpoints = static_cast<int>(g.cpStep.size());
                 st.steps = g.step;
             }
+            writeReport(pl, "resolviendo");
             return; // el tiempo real no mueve el juego mientras se resuelve
         }
 
@@ -1328,6 +1377,7 @@ class $modify(ACBase, GJBaseGameLayer) {
             g.acc -= STEP * static_cast<float>(done);
         }
         updatePercent(pl);
+        writeReport(pl, "ejecutando");
         if (Mod::get()->getSettingValue<bool>("debug-draw")) {
             acgdl::dbg::draw(pl, g.data, g.lastPath, g.lastPathOk);
         }

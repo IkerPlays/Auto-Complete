@@ -107,9 +107,16 @@ namespace acgdl {
         m_status->setString((std::string(what) + dots).c_str());
 
         m_diag->setString(st.diag.c_str());
+        // estimacion del tiempo restante (solo cuando ya hay datos suficientes)
+        std::string eta;
+        if (pct >= 3.f && st.elapsed >= 20.f) {
+            float rest = st.elapsed * (100.f - pct) / pct;
+            eta = rest >= 90.f ? fmt::format("   |   ~{} min", static_cast<int>(rest / 60.f + 0.5f))
+                               : fmt::format("   |   ~{} s", static_cast<int>(rest));
+        }
         m_stats->setString(fmt::format(
-            "Reintentos {}   |   Checkpoints {}   |   {} s",
-            st.attempts, st.checkpoints, static_cast<int>(st.elapsed)
+            "Reintentos {}   |   Checkpoints {}   |   {} s{}",
+            st.attempts, st.checkpoints, static_cast<int>(st.elapsed), eta
         ).c_str());
     }
 
