@@ -105,6 +105,11 @@ namespace {
         std::vector<cocos2d::CCPoint> lastPath; // ultima trayectoria prevista (depuracion)
         bool lastPathOk = false;
         float bestPercent = 0.f;
+        // estados (prefijos de pulsaciones) que ya fallaron muchas veces: si se vuelve a llegar a uno, se desvia
+        static constexpr uint64_t HASH0 = 1469598103934665603ull;
+        uint64_t runHash = HASH0;
+        std::vector<uint64_t> cpHash;
+        std::unordered_set<uint64_t> badState;
         bool trajChecked = false;
         int G = 3;                              // pasos por grupo: resolver, verificar y ejecutar usan lo mismo
         size_t planStart = 0;                   // paso en que empezo el plan del simulador que se sigue
@@ -249,6 +254,10 @@ namespace {
 
     void startReplay(PlayLayer* pl, int until, bool full);
 
+    inline void hashStep(bool down) {
+        g.runHash = (g.runHash ^ (down ? 2ull : 1ull)) * 1099511628211ull;
+    }
+
     // Alinea las pulsaciones a grupos de G pasos (el valor del primer paso de cada grupo), que es
     // exactamente lo que hacen la verificacion y la ejecucion.
     void quantizeGroups(std::vector<uint8_t>& v, int G) {
@@ -392,6 +401,9 @@ namespace {
         g.totalFails = 0;
         g.bestX = 0.f;
         g.bestPercent = 0.f;
+        g.runHash = Run::HASH0;
+        g.cpHash.clear();
+        g.badState.clear();
         g.step = 0;
         g.mutLeft = 0;
         g.died = false;
@@ -468,6 +480,8 @@ namespace {
         g.replayUntil = until;
         g.verifyFull = full;
         g.step = 0;
+        g.runHash = Run::HASH0;
+        g.cpHash.clear();
         g.cpStep.clear();
         g.hist.clear();
         g.lastCpX = -1000.f;
@@ -761,11 +775,16 @@ class $modify(ACBase, GJBaseGameLayer) {
             toRemove = std::min(toRemove, total);
             for (int i = 0; i < toRemove && pl->m_checkpointArray && pl->m_checkpointArray->count() > 0; i++) {
                 pl->removeCheckpoint(false); // el juego tambien limpia el objeto fisico del checkpoint
+                if (!g.cpHash.empty()) {
+                    g.badState.insert(g.cpHash.back()); // desde este estado ya se fallo muchas veces
+                    g.cpHash.pop_back();
+                }
                 g.cpStep.pop_back();
             }
         }
 
         int target = g.cpStep.empty() ? 0 : g.cpStep.back();
+        g.runHash = (g.cpHash.empty() || g.cpStep.empty()) ? Run::HASH0 : g.cpHash.back();
         g.step = target;
         g.inputs.resize(static_cast<size_t>(target));
         g.hist.clear();
@@ -775,8 +794,14 @@ class $modify(ACBase, GJBaseGameLayer) {
         pl->resetLevel();
 
         // otra forma de resolver el tramo
-        int len = std::max(0, g.deathStep - target);
-        int back = std::min(g.fails / 6, 16);
+        this->chooseMutation(pl, target, std::max(0, g.deathStep - target), std::min(g.fails / 6, 16));
+
+        // con el simulador, la busqueda sistematica va primero; el azar solo tras muchos fallos
+        if (g.trajOn && !g.mpcDisabled && g.fails <= 10) g.mutLeft = 0;
+    }
+
+    // Elige una variacion al azar para el tramo que empieza en `target` (len = pasos hasta el fallo).
+    void chooseMutation(PlayLayer* pl, int target, int len, int back) {
         g.mutBase = target;
         g.mutType = static_cast<int>(nextRand() % 12);
         g.orbSeed = nextRand();
@@ -833,8 +858,6 @@ class $modify(ACBase, GJBaseGameLayer) {
             g.mutLeft = 160 + back * 40 + static_cast<int>(nextRand() % 300);
         }
 
-        // con el simulador, la busqueda sistematica va primero; el azar solo tras muchos fallos
-        if (g.trajOn && !g.mpcDisabled && g.fails <= 10) g.mutLeft = 0;
     }
 
     // Politica con simulador: prueba el comportamiento del bot y variaciones (pulsar/soltar,
@@ -1091,7 +1114,17 @@ class $modify(ACBase, GJBaseGameLayer) {
 
         // checkpoint oficial de practica (solo sin boton pulsado, para que el estado se reproduzca igual)
         if (px - g.lastCpX >= g.cpSpacing && !g.holding && !p->m_isDead && g.step > 0) {
-            if (pl->markCheckpoint()) g.cpStep.push_back(g.step);
+            if (g.badState.count(g.runHash)) {
+                // se ha vuelto a llegar a un estado que ya fallo muchas veces: no se repite lo mismo.
+                // Se fuerza una variacion distinta justo aqui y no se guarda checkpoint.
+                this->chooseMutation(pl, g.step, 160, 6);
+                g.mutLeft = std::max(g.mutLeft, 240);
+                g.badState.erase(g.runHash); // solo una vez; si vuelve a fallar se marcara de nuevo
+                log::info("[AutoComplete] estado ya fallido en el paso {}: se prueba otra variacion", g.step);
+            } else if (pl->markCheckpoint()) {
+                g.cpStep.push_back(g.step);
+                g.cpHash.push_back(g.runHash);
+            }
             g.lastCpX = px;
         }
 
@@ -1167,7 +1200,10 @@ class $modify(ACBase, GJBaseGameLayer) {
             g.hum.since += g.G - 1; // el grupo ocupa G pasos de tiempo
         }
         setHold(pl, want);
-        for (int i = 0; i < g.G; i++) g.inputs.push_back(want ? 1 : 0);
+        for (int i = 0; i < g.G; i++) {
+            g.inputs.push_back(want ? 1 : 0);
+            hashStep(want);
+        }
 
         auto before = pl->m_gameState.m_currentProgress;
         GJBaseGameLayer::update(STEP * static_cast<float>(g.G));
@@ -1224,7 +1260,10 @@ class $modify(ACBase, GJBaseGameLayer) {
         g.bestX = std::max(g.bestX, px);
         g.bestPercent = std::max(g.bestPercent, pl->getCurrentPercent());
         if (px - g.lastCpX >= g.cpSpacing && !g.holding && !p->m_isDead && g.step > 0) {
-            if (pl->m_isPracticeMode && pl->markCheckpoint()) g.cpStep.push_back(g.step);
+            if (pl->m_isPracticeMode && pl->markCheckpoint()) {
+                g.cpStep.push_back(g.step);
+                g.cpHash.push_back(g.runHash);
+            }
             g.lastCpX = px;
         }
 
@@ -1234,6 +1273,7 @@ class $modify(ACBase, GJBaseGameLayer) {
         GJBaseGameLayer::update(STEP * static_cast<float>(k));
         int done = static_cast<int>(pl->m_gameState.m_currentProgress - before);
         if (done < 1 || done > k) done = k;
+        for (int i = 0; i < done; i++) hashStep(g.inputs[static_cast<size_t>(g.step + i)] != 0);
         g.step += done;
     }
 
